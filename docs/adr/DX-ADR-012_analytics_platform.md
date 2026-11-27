@@ -83,6 +83,8 @@ The new data is thus an **enrichment on top of** the imported history — per-re
 - **First instance — workload:**
     - *Job status sources* (`jobs.transitions`, `jobs.time_in_status`, `jobs.counts`, `jobs.events`, `jobs.durations`, `jobs.states`, `jobs.pilots`): transitions reconstructed from `JobLoggingDB` history (keyed by the real `(JobID, SeqNum)` primary key); VO read per row from `Jobs.vo` / `PilotAgents.vo` (DiracX installations are multi-VO by default, single-VO being the degenerate case); pilot occupancy sampled per site/CE/status.
     - *Jobs accounting source* (`jobs.accounting`): the superset of legacy DIRAC accounting records — per-job normalised CPU, wall clock, events generated, data volumes, sandbox sizes, final major/minor status — with the production-metadata dimensions above and interval-aware bucketing (jobs spread proportionally across the buckets they overlap, which yields average parallel core usage). This is the source that carries the C-RSG/LHCC CPU reporting.
+    - **Core counts** (numberOfProcessors) are a dimension of the job and pilot sources, enabling the MP-job breakdowns and core-based metrics (occupied cores, core-seconds, core-normalised CPU). The OLTP prerequisite — new `JobAttributes` (JobDB) and `PilotAttributes` (PilotAgentsDB) tables, values also saved as JobParameters (DIRACGrid/diracx#294) — does not exist yet; until it does, extraction parses the JDL.
+    - *Site capacity* (`sites.capacity`): usable cores per site/CE, sampled from the configuration (CS) — the denominator for occupied-vs-idle plots.
 - **Declared next instance — storage:** snapshot sources of space usage per (dataset, replica, storage element) from the replica catalog and SE accounting, with tape/disk as an SE-type dimension and dataset/replica instance counts as distinct-count metrics; popularity as its own source; externally fed endpoints (e.g. EOS non-grid space) through the outside-DiracX ingestion path.
 
 ### Access control — VO scope
@@ -135,6 +137,7 @@ DiracX runs on Kubernetes via `diracx-charts`. The loader path adds **zero new s
 - File-type / data-quality vocabulary of the storage source (RAW, DST, MC-DST, USER, BUFFER, ...) — the breakdown LHCb itself flags as undecided.
 - Unit normalisation: CPU stored as normalised seconds, with HS23 (and future recalibrations) applied as constants at query/dashboard level — confirm with C-RSG reporting practice.
 - Historic-import scope: legacy AccountingSystem first; whether the legacy monitoring record (WMSHistory in OpenSearch) is backfilled the same way into the `jobs.states` historic stratum.
+- Live extraction source for `jobs.accounting`: `JobDB` (+ `JobAttributes`) rather than the legacy accounting OLAP, whose bucket tables are never read for live data — settle how the CPU quantities (CPUTime, NormCPUTime, ExecTime) reach the platform live: accounting-report raw records, the new attributes/parameters tables, or a DiracX-native accounting flow.
 - The T₀ seam: whether the "import up to T₀, loaders from T₀" contract needs a stricter dedup rule, or the `origin` dimension as audit trail suffices.
 - Whether enriched dimensions (tier, federation, production metadata) are backfilled onto imported historic rows where the production metadata still resolves.
 - Response format evolution (JSON today; Arrow IPC streams for heavy consumers?).
