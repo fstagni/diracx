@@ -11,16 +11,16 @@
 
 DiracX gets an **Analytics Platform**: an OLAP system that collects, stores, and analyses operational data from every domain DiracX handles — workload (jobs, pilots, transformations), data management, storage — as the successor of the DIRAC "Accounting" and "Monitoring" systems, a distinction the platform deliberately does not keep.
 
-The platform follows an **ELT** architecture: data is *extracted* from the OLTP databases, *loaded* into a **Data Lakehouse** (a DuckLake catalog over Parquet files), and *transformed* into time-bucketed aggregates for dashboard consumption. Ingestion is **pull-based** and pluggable: scheduled loaders with incremental queries are the default path, an optional event stream (Kafka API) serves installations with fan-out or multi-source needs, and the historic accounting record retained by DIRAC is imported once into the same sources. Consumption is two-tier: a single `/api/analytics` service with VO-scoped, server-side enforced visibility feeds generic dashboard systems (Grafana via the Infinity plugin), while power users query the lakehouse directly with DuckDB. Jobs and pilots are the first instance of the pattern; storage, data management, and transformation analytics are expected to follow it.
+The platform follows an **ELT** architecture: data is *extracted* from the OLTP databases, *loaded* into a **Data Lakehouse** (a DuckLake catalog over Parquet files), and *transformed* into time-bucketed aggregates for dashboard consumption. Ingestion is **pull-based** and pluggable: scheduled loaders with incremental queries are the default path, an optional event stream (Kafka API) serves installations with fan-out or multi-source needs, and the historic accounting record retained by DIRAC is imported once into the same sources. Consumption is two-tier: a single `/api/analytics` service with VO-scoped, server-side enforced visibility feeds generic dashboard systems (Grafana via the Infinity plugin), while power users query the lakehouse directly with DuckDB.
 
 ## Motivation
 
 DIRAC's operational data is served today by two ageing, custom systems:
 
 - the **Accounting** system, push-based (clients push to a DataStore), holding aggregated records in MySQL with a custom, hardly maintainable plotting stack;
-- the **Monitoring** system (WMSHistory), likewise custom, with an OpenSearch-based rewrite attempt that stalled without community uptake.
+- the **Monitoring** system (which is effectively only used nowadays for WMSHistory), likewise custom, with an OpenSearch-based backend.
 
-Both are replaceable by standard analytics building blocks. The platform's ambition is therefore **not limited to replacing WMSHistory**: it is the successor of DIRAC's entire monitoring and accounting surface, and is expected to grow to every domain DiracX handles — workload (jobs, pilots, transformations/tasks), data management (files, replicas, catalogues), and storage (space usage, transfers) — becoming the single system of record for operational analytics across all of them. Known concrete drivers include accounting plots for MP jobs and wallclock-time accounting, blocked today by the legacy stack.
+Both are replaceable by standard analytics building blocks. The platform's ambition is therefore to be, at a minimum, the successor of DIRAC's entire monitoring and accounting surface, and is expected to grow to every domain DiracX handles — workload (jobs, pilots, transformations/tasks), data management (files, replicas, catalogues), and storage (space usage, transfers) — becoming the single system of record for operational analytics across all of them. Known concrete drivers include analytics for MP jobs and wallclock-time accounting, blocked today by the legacy stack.
 
 The distinction between OLAP and OTEL (OpenTelemetry) is kept deliberately: OLAP answers *"how many jobs ran on site X last month?"* (aggregated, historical); OTEL answers *"why did this specific request fail right now?"* (high-cardinality, real-time, system health). They serve different purposes and must not be mixed. An installation can operate without OTEL; it cannot operate meaningfully without an OLAP — hence DuckDB is a core dependency and the platform is not optional.
 
@@ -36,8 +36,6 @@ Further requirements captured with the community:
 
 Legacy systems and the analytics platform coexist during migration: the historic accounting record is imported once into the platform (see *Historic data*), while new data flows in incrementally.
 
-The approach was presented at the 12th Dirac(X) Users' Workshop as *"Analytics in DiracX — A Comprehensive OLAP Approach"* (https://fstagni.github.io/2026_DUW_Analytics_DiracX/).
-
 ## Specification
 
 ### Terminology
@@ -46,7 +44,7 @@ The canonical language is defined in [`GLOSSARY.md`](../../GLOSSARY.md): *analyt
 
 ### Architecture
 
-- **One shared lakehouse per installation.** A DuckLake catalog (PostgreSQL recommended; SQLite acceptable for development — it is single-writer) over **Parquet files on S3-compatible object storage**. A POSIX filesystem works but is not advised. DuckDB is not a server: every writer and reader `ATTACH`es the catalog in-process.
+- **One shared lakehouse per installation.** A DuckLake catalog (PostgreSQL recommended, or MySQL if fully supported) over **Parquet files on S3-compatible object storage**. A POSIX filesystem works but is not advised. DuckDB is not a server: every writer and reader `ATTACH`es the catalog in-process.
 - **Raw is the source of truth** and is retained indefinitely. **Buckets** are derived accelerators (hour, day) produced by a bucketing task; missing bucket coverage falls back to on-demand aggregation over raw, so any question is always answerable. Buckets are prunable caches.
 - **The lakehouse is the integration point.** Nothing in the serving layer depends on how data arrived.
 
@@ -54,10 +52,10 @@ The canonical language is defined in [`GLOSSARY.md`](../../GLOSSARY.md): *analyt
 
 The lakehouse does not care *how* data is extracted — only that it arrives. Each source picks its own mechanism; two paths are provided:
 
-Loaders read the **DiracX OLTP**; DIRAC's legacy databases are never read live — the legacy footprint enters the platform only through the historic import (see *Historic data*). The first loaders duplicate the extraction already implemented by the LHCbDIRAC exporter agents (accounting dumps, storage-usage consolidation, production-activity walks), replacing their S3/OpenSearch delivery with lakehouse loads.
+Loaders read the **DiracX OLTP**; DIRAC's legacy databases are never read live — the legacy footprint enters the platform only through the historic import (see *Historic data*).
 
 1. **Loaders (default, zero new infrastructure).** Scheduled DiracX tasks that extract from one OLTP source with incremental queries (`WHERE LastUpdateTime > ?`, or `WHERE JournalID > ?` for DX-ADR-009 journalled counters, which are a ready-made CDC source), reconstruct domain events, and commit the new events, their aggregates, and their **cursor** to the lakehouse **in one transaction** — cursor and data advance atomically.
-2. **Event stream (optional).** A Kafka-API log (e.g. Redpanda) between producers and the lakehouse, for installations that need fan-out to non-analytics consumers or multiple external ingestion sources contributing to the same lakehouse. Consumers commit stream offsets with the data they produce. Shipped upstream behind an extra (`aiokafka`); the producer/aggregator pattern exists in the Belle II extension and can be charted in `diracx-charts` when needed.
+2. **Event stream (optional).** A Kafka-API log (e.g. Redpanda) between producers and the lakehouse, for installations that need fan-out to non-analytics consumers or multiple external ingestion sources contributing to the same lakehouse (or to a different analytics backend, external to DiracX). Consumers commit stream offsets with the data they produce. Shipped upstream behind an extra (`aiokafka`); the producer/aggregator pattern can be charted in `diracx-charts` when needed.
 
 Extensions can register additional ingestion sources; loading and reading the lakehouse from outside DiracX is supported by design (it is a DuckLake: any DuckDB client with catalog and storage credentials).
 
@@ -109,7 +107,7 @@ Sources carry a `vo` dimension; per-user scoping applies wherever an owner dimen
 
 ### Deployment
 
-DiracX runs on Kubernetes via `diracx-charts`. The loader path adds **zero new services**: loaders run in the existing task workers, the catalog is the existing PostgreSQL, the data lives in the already-required S3. Only the optional event-stream path introduces a new stateful service (Redpanda or alike).
+DiracX runs on Kubernetes via `diracx-charts`. The loader path adds **zero new services**: loaders run in the existing task workers, the catalog is the existing SQL, the data lives in the already-required S3. Only the optional event-stream path introduces a new stateful service (Redpanda or alike).
 
 ## Rationale
 
@@ -129,7 +127,7 @@ DiracX runs on Kubernetes via `diracx-charts`. The loader path adds **zero new s
 - **ClickHouse** as the OLAP engine: it would be yet another service to deploy and operate.
 - **Log-based CDC** (MySQL binlog, Oracle redo log): coupled to the OLTP technology, perceived as an added complication, and milli-second freshness is not needed.
 - **Grafana DuckDB plugin** (direct DB dashboards): not officially supported by Grafana, requires specific images, scalability concerns.
-- **Kafka as the mandatory ingestion buffer** (the initial Belle II design): it would force a stateful service on every installation and, since events are reconstructed from full source history anyway, its ordering guarantees are redundant for correctness — while cursor-and-data-in-one-transaction loaders are strictly safer than publish-then-commit. Kept only as the optional event-stream path; a future ADR may supersede this one if fan-out demand materialises.
+- **Kafka as the mandatory ingestion buffer**: it would force a stateful service on every installation and, since events are reconstructed from full source history anyway, its ordering guarantees are redundant for correctness — while cursor-and-data-in-one-transaction loaders are strictly safer than publish-then-commit. Kept only as the optional event-stream path; a future ADR may supersede this one if fan-out demand materialises.
 - **ETL** (transform before load): raw is the source of truth; transformation happens in the lakehouse, after load.
 - **Importing legacy bucket aggregates** for the historic record: the raw accounting records were never pruned, so full-fidelity history is available; bucket rows would only add coarseness. Bucket tables remain the fallback for a type that did prune its raw records.
 - **A recurring historic-import loader**: the salvage is a one-off import; recurring machinery would duplicate the live loaders' contract for no benefit.
@@ -137,12 +135,10 @@ DiracX runs on Kubernetes via `diracx-charts`. The loader path adds **zero new s
 ## Open Issues
 
 - Bucket sizes and retention windows (hourly/daily/monthly) — open to community feedback.
-- File-type / data-quality vocabulary of the storage source (RAW, DST, MC-DST, USER, BUFFER, ...) — the breakdown LHCb itself flags as undecided.
-- Unit normalisation: CPU stored as normalised seconds, with HS23 (and future recalibrations) applied as constants at query/dashboard level — confirm with C-RSG reporting practice.
+- Unit normalisation: CPU stored as normalised seconds, with HS23 (and future recalibrations) applied as constants at query/dashboard level.
 - Historic-import scope: legacy AccountingSystem first; whether the legacy monitoring record (WMSHistory in OpenSearch) is backfilled the same way into the `jobs.states` historic stratum.
 - Where the accounting quantities (CPUTime, NormCPUTime, ExecTime, events) live in the DiracX OLTP: carried by the extended TransformationDB schema, captured through new attributes/parameters tables, or a DiracX-native accounting flow (e.g. DX-ADR-009-style counters). The legacy accounting OLAP is only dumped as history, never read live.
 - The T₀ seam: whether the "import up to T₀, loaders from T₀" contract needs a stricter dedup rule, or the `origin` dimension as audit trail suffices.
 - Response format evolution (JSON today; Arrow IPC streams for heavy consumers?).
 - Mechanism for designating community operator/VO-administrator roles (per-VO property vs group semantics).
-- Short-lived credential minting for power-user direct access.
 - Which domain is implemented next after jobs/pilots (storage vs data management vs transformations).
