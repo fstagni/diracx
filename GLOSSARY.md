@@ -11,7 +11,7 @@ The system that collects, stores, and analyses operational data from every Dirac
 _Avoid_: monitoring (only one use of it), accounting (a legacy DIRAC system it replaces)
 
 **OLTP source**:
-A database hosting the business logic of DiracX whose data feeds the analytics platform (e.g. JobDB, PilotAgentsDB, journalled counters).
+A database hosting the business logic of DiracX whose data feeds the analytics platform (e.g. the transformation/workgraph/parcel database, the pilot database, journalled counters).
 _Avoid_: production DB, source DB
 
 **Lakehouse**:
@@ -77,6 +77,10 @@ _Avoid_: status change (verbose), event alone (ambiguous)
 **Occupancy**:
 The number of entities in each state over time, as a level; the level is the sum of every transition before a moment.
 _Avoid_: history, WMSHistory (the legacy DIRAC mechanism this replaces)
+
+**Parcel**:
+The unit of work or data flowing through a DiracX workgraph transformation; the workload analytics read the parcel lifecycle.
+_Avoid_: task, job (a legacy DIRAC concept)
 
 **Snapshot**:
 A sampled measurement of a level at a point in time (e.g. space used on a storage element, taken daily); sources built from snapshots record levels, not events.
