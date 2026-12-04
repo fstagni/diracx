@@ -40,7 +40,32 @@ Legacy systems and the analytics platform coexist during migration: the historic
 
 ### Terminology
 
-The canonical language is defined in [`GLOSSARY.md`](../../GLOSSARY.md): *analytics platform*, *OLTP source*, *lakehouse*, *ingestion source*, *loader*, *cursor*, *event stream*, *raw*, *bucket*, *bucketing*, *source*, *dimension*, *metric*, *granularity*, *transition*, *occupancy*, *power user*, *VO scope*. ELT — not ETL — is the ingestion pattern: extract from the OLTP, load into the lakehouse, transform for consumption later.
+The vocabulary of this ADR, used throughout:
+
+- **Analytics platform** (OLAP): the system collecting, storing, and analysing operational data from every DiracX domain — the successor of what DIRAC called "Accounting" and "Monitoring", a distinction the platform deliberately does not keep.
+- **OLTP**: the databases hosting the business logic of DiracX, from which analytics data is extracted.
+- **Lakehouse**: the append-only, versioned columnar store — a DuckLake catalog over Parquet files — holding the analytics data of one installation.
+- **Ingestion source**: anything that feeds the lakehouse: loaders reading OLTP sources, an event stream fed by external producers, or bulk historic loads.
+- **Loader**: a scheduled task that extracts data from one OLTP source and loads it into the lakehouse together with its cursor, in one transaction.
+- **Cursor**: the position in an OLTP source beyond which a loader has already collected data, committed in the same transaction as the data it marks.
+- **Event stream**: the optional, ordered log of domain events (Kafka API) through which installations with fan-out or multi-source needs can feed the lakehouse.
+- **Raw**: the per-record data of the lakehouse; the source of truth, retained indefinitely.
+- **Bucket**: a pre-aggregated, time-binned table derived from raw records to accelerate queries; prunable at any time, since raw can always rebuild it.
+- **Bucketing**: the transform that derives buckets from raw records, by time granularity.
+- **Source**: a queryable relation of the lakehouse, published with its time column, its dimensions, and its metrics.
+- **Dimension**: a column of a source that rows can be grouped or filtered by (e.g. VO, site, owner, status).
+- **Metric**: an aggregate computed over rows of a source (e.g. number of jobs, average seconds).
+- **Granularity**: the time bucket of a query result: minute, hour, day, week, month, or all.
+- **Transition**: a domain state change: one event, with the state left, the state entered, and when it happened.
+- **Occupancy**: the number of entities in each state over time, as a level; the level is the sum of every transition before a moment.
+- **Snapshot**: a sampled measurement of a level at a point in time (e.g. space used on a storage element); snapshot sources record levels, not events.
+- **Backfill**: a one-off bulk import of historic records into the lakehouse, stamped with its origin.
+- **Origin**: the provenance of an analytics row: backfilled from a legacy system, or collected live by a loader.
+- **Power user**: a member of the community granted direct access to the lakehouse, querying and visualising it per-VO or per-installation without going through the DiracX API.
+- **VO scope**: the rule that analytics rows are only visible to the community they belong to: users see their own data, their community's designated roles see all of it, and installation administrators see every community's.
+- **Parcel**: the unit of work or data flowing through a DiracX workgraph transformation; the workload analytics read the parcel lifecycle.
+
+ELT — not ETL — is the ingestion pattern: extract from the OLTP, load into the lakehouse, transform for consumption later.
 
 ### Architecture
 
