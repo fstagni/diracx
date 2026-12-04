@@ -84,6 +84,11 @@ Loaders read the **DiracX OLTP**; DIRAC's legacy databases are never read live �
 
 Extensions can register additional ingestion sources; loading and reading the lakehouse from outside DiracX is supported by design (it is a DuckLake: any DuckDB client with catalog and storage credentials).
 
+**Loader placement follows OLTP ownership.** A loader lives at the layer owning the OLTP it reads: extraction that is generic to every installation (accounting, jobs, pilots) is a DiracX core task; extraction from a database owned by an extension (e.g. the LHCb Bookkeeping) is an extension task (e.g. in `lhcbdiracx`). The first instances of both already exist as LHCbDIRAC agents to duplicate:
+
+- the **JobAccountingDumpAgent** — nothing LHCb-specific in it: duplicated as a **DiracX core task**, it becomes the vehicle of the historic accounting import, dumping the legacy accounting into the lakehouse incrementally up to the cutover instant T₀;
+- the **ProductionActivityDumpAgent** — extracts only from the Bookkeeping, whose schema does not change when moving to DiracX: duplicated as an **lhcbdiracx task** loading into the lakehouse, which requires the lakehouse machinery to already be defined in DiracX.
+
 ### Historic data
 
 The legacy AccountingSystem retains its **raw accounting records** (the per-type `type_<type>` tables) for the whole history, so the historic record is salvageable at **full fidelity** — no coarser granularity needs to be accepted for old data. (Types may optionally define a `dataTimespan` after which raw records are pruned; where that happened, the legacy adaptive-length bucket tables are the fallback.)
