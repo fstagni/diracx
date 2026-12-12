@@ -2,7 +2,7 @@
 
 ## Metadata
 
-- **Created By:** Federico Stagni, Dhiraj Kalita
+- **Created By:** Federico Stagni, Christophe Haen, Dhiraj Kalita
 - **Date:** 2026-11-27
 - **Status:** Draft
 - **Decision Maker(s):** DiracX development team
@@ -95,15 +95,15 @@ What sits between extract and load is a deployment choice, selected by configura
 One scheduled DiracX task runs both halves in sequence: it extracts pages from the cursor until caught up or until its batch limit, then commits events, aggregates, and the new cursor **in one transaction** — cursor and data advance atomically.
 
 - **Zero new infrastructure:** runs in the existing task workers against the catalog and object storage.
-- **The OLTP is the buffer:** a failed commit leaves the cursor where it was; the next run extracts the same pages again.
+- **The OLTP is the buffer:** data waits in the OLTP until it is loaded. The cursor only moves forward after a successful commit, so if a run fails, the next run simply reads the same rows again.
 - **Ordering:** the periodic-task mutex guarantees one run at a time, so each entity's events are loaded in order.
 - **Freshness:** bounded by the loader interval (minutes) — the same commit cadence that bounds freshness in stream mode, chosen to keep the number of data files low.
 
 Intended for most installations: small and medium VOs, and single-source domains.
 
-#### Optional: event stream (Redpanda)
+#### Optional: event stream (Kafka-API)
 
-When an installation's volume or topology outgrows one sequential loader, a Kafka-API log — Redpanda recommended — is placed between the halves. Shipped upstream behind an extra (`aiokafka`); the Redpanda component can be charted in `diracx-charts` when needed.
+When an installation's volume or topology outgrows one sequential loader, a Kafka-API log — is placed between the halves. Shipped upstream behind an extra (`aiokafka`); the Kafka-API component can be charted in `diracx-charts` when needed.
 
 - **Producers** run extract continuously at short intervals (seconds) and publish events keyed by entity (e.g. `JobID`), so per-entity order holds within a partition. A producer publishes its cursor only after its events are acknowledged.
 - **The consumer** runs load at the commit cadence, reads from offsets stored *in the lakehouse*, and commits them in the same transaction as the data they produced (no consumer-group offsets).
@@ -124,7 +124,6 @@ With the stream enabled, its topics can feed OTEL without a second extraction fr
 - **Opt-in, driven by community requirements:** enabled only where a community has a real-time operational need; the loader-only default has no OTEL fan-out.
 - **Independent of analytics:** the OTEL consumer has its own offsets; its lag, failure, or removal never affects what reaches the lakehouse, and the lakehouse never reads from OTEL.
 - **Selective:** only event types chosen for an operational purpose are forwarded, never whole topics by default — OTEL carries real-time signals, not a second copy of the analytics.
-- **Candidates — still to be decided:** which events are worth forwarding is an open issue. **Data popularity** is the leading example: the lakehouse keeps its history as the popularity source of the storage instance (see *Serving*), while OTEL could drive near-real-time reactions such as hot-data replication or alerts on access spikes. Others: job failures per site, pilot submission errors.
 
 #### Choosing a mode
 
@@ -248,4 +247,3 @@ DiracX runs on Kubernetes via `diracx-charts`.
 - Whether producers outside DiracX publish to the stream or write to the lakehouse directly.
 - **Which events to forward to OTEL**, and in what form (log records vs derived metrics); data popularity is the first candidate. Each needs a clear operational use the lakehouse cannot serve.
 - OTEL cardinality: owner, LFN, and JobID are acceptable as log attributes but not as metric labels.
-- Access control in the OTEL backend: forwarded events leave the VO-scoped `/api/analytics`, so the visibility ladder must be re-enforced there (or the attributes dropped).
