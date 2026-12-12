@@ -2,7 +2,7 @@
 
 ## Metadata
 
-- **Created By:** Federico Stagni, Dhiraj Kalita
+- **Created By:** Federico Stagni, Christophe Haen, Dhiraj Kalita
 - **Date:** 2026-11-27
 - **Status:** Draft
 - **Decision Maker(s):** DiracX development team
@@ -11,7 +11,7 @@
 
 DiracX gets an **Analytics Platform**: an OLAP system that collects, stores, and analyses operational data from every domain DiracX handles — workload (jobs, pilots, transformations), data management, storage — as the successor of the DIRAC "Accounting" and "Monitoring" systems, a distinction the platform deliberately does not keep.
 
-The platform follows an **ELT** architecture: data is *extracted* from the OLTP databases, *loaded* into a **Data Lakehouse** (a DuckLake catalog over Parquet files), and *transformed* into time-bucketed aggregates for dashboard consumption. Ingestion is **pull-based** and pluggable: scheduled loaders with incremental queries are the default path, an optional event stream (Kafka API) serves installations with fan-out or multi-source needs, and the historic accounting record retained by DIRAC is imported once into the same sources. Consumption is two-tier: a single `/api/analytics` service with VO-scoped, server-side enforced visibility feeds generic dashboard systems (Grafana via the Infinity plugin), while power users query the lakehouse directly with DuckDB.
+The platform follows an **ELT** architecture: data is *extracted* from the OLTP databases, *loaded* into a **Data Lakehouse** (a DuckLake catalog over Parquet files), and *transformed* into time-bucketed aggregates for dashboard consumption. Ingestion is **pull-based** and pluggable: scheduled loaders with incremental queries are the default path; an opt-in event stream (Kafka API, e.g. Redpanda) serves high-volume, multi-source, or fan-out installations — including forwarding selected events to OpenTelemetry where a community needs it; and the historic accounting record retained by DIRAC is imported once into the same sources.
 
 ## Motivation
 
@@ -23,6 +23,8 @@ DIRAC's operational data is served today by two ageing, custom systems:
 Both are replaceable by standard analytics building blocks. The platform's ambition is therefore to be, at a minimum, the successor of DIRAC's entire monitoring and accounting surface, and is expected to grow to every domain DiracX handles — workload (jobs, pilots, transformations/tasks), data management (files, replicas, catalogues), and storage (space usage, transfers) — becoming the single system of record for operational analytics across all of them. Known concrete drivers include analytics for MP jobs and wallclock-time accounting, blocked today by the legacy stack.
 
 The distinction between OLAP and OTEL (OpenTelemetry) is kept deliberately: OLAP answers *"how many jobs ran on site X last month?"* (aggregated, historical); OTEL answers *"why did this specific request fail right now?"* (high-cardinality, real-time, system health). They serve different purposes and must not be mixed. An installation can operate without OTEL; it cannot operate meaningfully without an OLAP — hence DuckDB is a core dependency and the platform is not optional.
+
+Keeping the two stores apart does not preclude a bridge between them: where a community needs it, the optional event stream (see *Ingestion*) can forward selected events to OTEL as an independent consumer, with the lakehouse remaining the system of record for analytics and OTEL receiving only operational signals.
 
 Further requirements captured with the community:
 
@@ -48,7 +50,9 @@ The vocabulary of this ADR, used throughout:
 - **Ingestion source**: anything that feeds the lakehouse: loaders reading OLTP sources, an event stream fed by external producers, or bulk historic loads.
 - **Loader**: a scheduled task that extracts data from one OLTP source and loads it into the lakehouse together with its cursor, in one transaction.
 - **Cursor**: the position in an OLTP source beyond which a loader has already collected data, committed in the same transaction as the data it marks.
-- **Event stream**: the optional, ordered log of domain events (Kafka API) through which installations with fan-out or multi-source needs can feed the lakehouse.
+- **Cursor lag**: how far a cursor trails its OLTP source (source time minus cursor time); the ingestion freshness metric, in both ingestion modes.
+- **Natural key**: the key identifying an event in its OLTP source (e.g. `(JobID, SeqNum)`); load drops events whose key is already stored, which makes ingestion exactly-once even when an event is extracted twice.
+- **Event stream**: the opt-in, ordered log of domain events (Kafka API, e.g. Redpanda) placed between extraction and load, for installations with high-volume, multi-source, or fan-out needs; also the branch point for forwarding selected events to OpenTelemetry.
 - **Raw**: the per-record data of the lakehouse; the source of truth, retained indefinitely.
 - **Bucket**: a pre-aggregated, time-binned table derived from raw records to accelerate queries; prunable at any time, since raw can always rebuild it.
 - **Bucketing**: the transform that derives buckets from raw records, by time granularity.
@@ -75,14 +79,76 @@ ELT — not ETL — is the ingestion pattern: extract from the OLTP, load into t
 
 ### Ingestion
 
-The lakehouse does not care *how* data is extracted — only that it arrives. Each source picks its own mechanism; two paths are provided:
+The lakehouse does not care *how* data is extracted — only that every event arrives exactly once. Every **ingestion source** is built from the same two halves:
+
+- **extract** — an incremental query against one OLTP source from a **cursor** (`WHERE LastUpdateTime > ?`, or `WHERE JournalID > ?` for DX-ADR-009 journalled counters, which are a ready-made CDC source) that reconstructs domain events;
+- **load** — one lakehouse transaction that appends the new events, updates their aggregates, and records how far it has read.
+
+Every source declares a **natural key** for its events, and load drops events whose key is already stored. Both modes below may extract an event more than once (a loader re-extracts after a failed commit, a producer republishes after a crash); the natural key is what makes the lakehouse exactly-once in both.
 
 Loaders read the **DiracX OLTP**; DIRAC's legacy databases are never read live — the legacy footprint enters the platform only through the historic import (see *Historic data*).
 
-1. **Loaders (default, zero new infrastructure).** Scheduled DiracX tasks that extract from one OLTP source with incremental queries (`WHERE LastUpdateTime > ?`, or `WHERE JournalID > ?` for DX-ADR-009 journalled counters, which are a ready-made CDC source), reconstruct domain events, and commit the new events, their aggregates, and their **cursor** to the lakehouse **in one transaction** — cursor and data advance atomically.
-2. **Event stream (optional).** A Kafka-API log (e.g. Redpanda) between producers and the lakehouse, for installations that need fan-out to non-analytics consumers or multiple external ingestion sources contributing to the same lakehouse (or to a different analytics backend, external to DiracX). Consumers commit stream offsets with the data they produce. Shipped upstream behind an extra (`aiokafka`); the producer/aggregator pattern can be charted in `diracx-charts` when needed.
+What sits between extract and load is a deployment choice, selected by configuration, with no change to the source's code.
 
-Extensions can register additional ingestion sources; loading and reading the lakehouse from outside DiracX is supported by design (it is a DuckLake: any DuckDB client with catalog and storage credentials).
+#### Default: loader
+
+One scheduled DiracX task runs both halves in sequence: it extracts pages from the cursor until caught up or until its batch limit, then commits events, aggregates, and the new cursor **in one transaction** — cursor and data advance atomically.
+
+- **Zero new infrastructure:** runs in the existing task workers against the catalog and object storage.
+- **The OLTP is the buffer:** data waits in the OLTP until it is loaded. The cursor only moves forward after a successful commit, so if a run fails, the next run simply reads the same rows again.
+- **Ordering:** the periodic-task mutex guarantees one run at a time, so each entity's events are loaded in order.
+- **Freshness:** bounded by the loader interval (minutes) — the same commit cadence that bounds freshness in stream mode, chosen to keep the number of data files low.
+
+Intended for most installations: small and medium VOs, and single-source domains.
+
+#### Optional: event stream (Kafka-API)
+
+When an installation's volume or topology outgrows one sequential loader, a Kafka-API log — is placed between the halves. Shipped upstream behind an extra (`aiokafka`); the Kafka-API component can be charted in `diracx-charts` when needed.
+
+- **Producers** run extract continuously at short intervals (seconds) and publish events keyed by entity (e.g. `JobID`), so per-entity order holds within a partition. A producer publishes its cursor only after its events are acknowledged.
+- **The consumer** runs load at the commit cadence, reads from offsets stored *in the lakehouse*, and commits them in the same transaction as the data they produced (no consumer-group offsets).
+
+What the stream adds:
+
+- **Extraction continues while the lakehouse is unavailable** (catalog outage, compaction, maintenance, aggregation backlog), up to the stream's retention. This matters for snapshot sources (e.g. pilot occupancy) and for rows hard-deleted soon after their last change.
+- **Steady OLTP load:** small frequent queries instead of a burst per commit.
+- **Many producers, one lakehouse:** several OLTP sources, producers outside DiracX, and per-domain producers that scale independently — or feeding a different analytics backend, external to DiracX.
+- **Fan-out** to consumers other than analytics, in particular **OpenTelemetry** (below).
+
+What it does **not** add: lakehouse write throughput (still one committer per group of tables), nor durability of record — stream retention is a buffer; raw in the lakehouse remains the source of truth.
+
+#### Fan-out to OpenTelemetry
+
+With the stream enabled, its topics can feed OTEL without a second extraction from the OLTP: an OpenTelemetry Collector (e.g. its Kafka receiver) subscribes to selected topics as its own consumer, maps events to OTEL log records or metrics, and exports them to the installation's observability backend.
+
+- **Opt-in, driven by community requirements:** enabled only where a community has a real-time operational need; the loader-only default has no OTEL fan-out.
+- **Independent of analytics:** the OTEL consumer has its own offsets; its lag, failure, or removal never affects what reaches the lakehouse, and the lakehouse never reads from OTEL.
+- **Selective:** only event types chosen for an operational purpose are forwarded, never whole topics by default — OTEL carries real-time signals, not a second copy of the analytics.
+
+#### Choosing a mode
+
+The mode is set per installation (optionally per ingestion source), not per VO: the lakehouse and the OLTP are shared by all VOs of an installation. Large single-VO installations are the typical stream users; multi-VO installations with modest volume keep the loader.
+
+Move an installation (or one source) to the event stream when any of these holds:
+
+1. **Cursor lag** persistently exceeds a few loader intervals — catch-up no longer fits in one run.
+2. A source must be read **more often than the lakehouse commits** (snapshots), or its rows disappear faster than the loader interval.
+3. Extraction **must not pause** during lakehouse downtime.
+4. More than one producer, or producers **outside DiracX**, feed the same lakehouse.
+5. **Consumers other than analytics** need the events, including **forwarding to OpenTelemetry** for a community's real-time monitoring needs.
+
+Both modes expose cursor lag as the ingestion freshness metric; stream mode adds consumer lag. Cursor lag is how an installation knows it has outgrown the loader.
+
+Switching is a configuration change in both directions:
+
+- **Loader → stream:** stop the loader, seed the producer cursor from the lakehouse cursor, start producers and consumer.
+- **Stream → loader:** stop producers, let the consumer drain the stream, copy the last producer cursor into the lakehouse cursor, start the loader.
+
+Load deduplicates on the natural key, so any overlap during a switch is harmless.
+
+#### Extensions and placement
+
+Extensions can register additional ingestion sources — an extract half (with its natural key) and a load half; the loader and stream wiring is shared, so every source supports both modes. Loading and reading the lakehouse from outside DiracX is supported by design (it is a DuckLake: any DuckDB client with catalog and storage credentials), or, where the stream is enabled, by publishing to it.
 
 **Loader placement follows OLTP ownership.** A loader lives at the layer owning the OLTP it reads: extraction that is generic to every installation (accounting, jobs, pilots) is a DiracX core task; extraction from a database owned by an extension is an extension task. Which existing exporters are duplicated into which layer, and when, is part of the tasks puzzle to be built later on.
 
@@ -134,7 +200,11 @@ Sources carry a `vo` dimension; per-user scoping applies wherever an owner dimen
 
 ### Deployment
 
-DiracX runs on Kubernetes via `diracx-charts`. The loader path adds **zero new services**: loaders run in the existing task workers, the catalog is the existing SQL, the data lives in the already-required S3. Only the optional event-stream path introduces a new stateful service (Redpanda or alike).
+DiracX runs on Kubernetes via `diracx-charts`.
+
+- **Default (loader):** **zero new services**. Loaders run in the existing task workers, the catalog is the existing SQL, the data lives in the already-required S3.
+- **Event stream:** enabled by installing the `aiokafka` extra and turning on the optional Redpanda component in `diracx-charts` (disabled by default), then pointing the ingestion settings at it. This is the only path that introduces a new stateful service. Its sizing (retention, partitions, disk) follows from the longest lakehouse outage it must absorb and the peak extraction rate.
+- **OTEL fan-out:** an OpenTelemetry Collector consuming selected topics, deployed with the installation's observability stack; requires the event stream.
 
 ## Rationale
 
@@ -142,7 +212,8 @@ DiracX runs on Kubernetes via `diracx-charts`. The loader path adds **zero new s
 - **DuckDB + DuckLake:** in-process (no server to deploy), ACID transactions over multi-table commits (which is what makes loader cursors atomic), snapshots/time travel, schema evolution, open Parquet storage, and a "multiplayer" concurrency model vanilla DuckDB lacks. Each reader — API request, power-user laptop — brings its own compute.
 - **Pull-based extraction:** mirrors how the data already lives (indexed `LastUpdateTime` columns, journalled counters) and removes the failure-prone push machinery of the legacy accounting clients.
 - **Incremental queries over log-based CDC:** no coupling to a specific OLTP implementation, no milli-second-freshness requirement, no triggers or binlog parsing to maintain.
-- **Dual ingestion paths:** the loader keeps every installation able to run analytics with nothing new to operate; the event stream exists because fan-out and multi-source installations are real, but it is optional so that simplicity remains the default.
+- **Two ingestion modes, one ingestion source:** the loader keeps every installation able to run analytics with nothing new to operate; the event stream exists because high-volume, multi-source, and fan-out installations are real. Both share the extract and load halves and natural-key deduplication, so an installation picks a mode by its operational needs — not by what code exists — and can change its mind with a configuration change. Simplicity is the default; scale is opt-in.
+- **The stream as the bridge to OTEL:** the stream is the only point where events exist before aggregation, which makes it the natural branch towards OpenTelemetry. Communities needing real-time operational signals get them as a by-product of the stream, with no second extraction and no change to the analytics path.
 - **One shared lakehouse:** cross-domain correlation (jobs with storage, transformations with data movement) is the point of a lakehouse; domain isolation happens at the table level.
 - **One analytics service:** the source/dimension/metric query model is domain-agnostic; per-domain services would multiply near-identical routers and foreclose cross-domain queries at the API level.
 - **The visibility ladder:** analytics includes per-user detail (owner is a dimension), so server-side filter injection — not dashboard configuration — is what makes the ladder trustworthy; power users are excluded because their direct access is credential-governed.
@@ -154,7 +225,8 @@ DiracX runs on Kubernetes via `diracx-charts`. The loader path adds **zero new s
 - **ClickHouse** as the OLAP engine: it would be yet another service to deploy and operate.
 - **Log-based CDC** (MySQL binlog, Oracle redo log): coupled to the OLTP technology, perceived as an added complication, and milli-second freshness is not needed.
 - **Grafana DuckDB plugin** (direct DB dashboards): not officially supported by Grafana, requires specific images, scalability concerns.
-- **Kafka as the mandatory ingestion buffer**: it would force a stateful service on every installation and, since events are reconstructed from full source history anyway, its ordering guarantees are redundant for correctness — while cursor-and-data-in-one-transaction loaders are strictly safer than publish-then-commit. Kept only as the optional event-stream path; a future ADR may supersede this one if fan-out demand materialises.
+- **Kafka as the mandatory ingestion buffer**: it would force a stateful service on every installation, including the many that will never need it, and it is redundant for correctness — events are reconstructed from full source history and deduplicated on their natural key, and a cursor committed with its data is strictly safer than publish-then-commit. Kept as the opt-in event-stream mode, selected by the criteria in *Choosing a mode*.
+- **Sending analytics data to OTEL instead of the lakehouse:** OTEL backends are built for real-time, short-retention signals, not historical aggregation; OTEL receives selected events only, as a downstream consumer of the stream.
 - **ETL** (transform before load): raw is the source of truth; transformation happens in the lakehouse, after load.
 - **Importing legacy bucket aggregates** for the historic record: the raw accounting records were never pruned, so full-fidelity history is available; bucket rows would only add coarseness. Bucket tables remain the fallback for a type that did prune its raw records.
 - **A recurring historic-import loader**: the salvage is a one-off import; recurring machinery would duplicate the live loaders' contract for no benefit.
@@ -169,3 +241,9 @@ DiracX runs on Kubernetes via `diracx-charts`. The loader path adds **zero new s
 - Response format evolution (JSON today; Arrow IPC streams for heavy consumers?).
 - Mechanism for designating community operator/VO-administrator roles (per-VO property vs group semantics).
 - Which domain is implemented next after jobs/pilots (storage vs data management vs transformations).
+- Default cursor-lag threshold that triggers a move to the event stream, and whether it raises an alert.
+- Whether the ingestion mode is per installation only, or per ingestion source.
+- Recommended Redpanda retention — it must cover the longest lakehouse outage an installation is willing to absorb.
+- Whether producers outside DiracX publish to the stream or write to the lakehouse directly.
+- **Which events to forward to OTEL**, and in what form (log records vs derived metrics); data popularity is the first candidate. Each needs a clear operational use the lakehouse cannot serve.
+- OTEL cardinality: owner, LFN, and JobID are acceptable as log attributes but not as metric labels.
