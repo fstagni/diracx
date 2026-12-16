@@ -302,6 +302,8 @@ nav:
       - DX-ADR-008 - Data management transformations: adr/DX-ADR-008_data_management.md
       - DX-ADR-009 - Journalled counters: adr/DX-ADR-009_counters.md
       - DX-ADR-010 - The DiracX Analytics Platform: adr/DX-ADR-010_analytics_platform.md
+      - DX-ADR-011 - The Analytics Event Journal: adr/DX-ADR-011_event_journal.md
+      - DX-ADR-012 - The Physical Lakehouse: adr/DX-ADR-012_lakehouse_physical.md
 
 markdown_extensions:
   - admonition

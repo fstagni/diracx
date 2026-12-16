@@ -14,6 +14,8 @@ Architecture Decision Records (ADRs) document significant design decisions made 
 | [DX-ADR-008](DX-ADR-008_data_management.md)    | Data management transformations        | Draft  |
 | [DX-ADR-009](DX-ADR-009_counters.md)           | Journalled counters                    | Draft  |
 | [DX-ADR-010](DX-ADR-010_analytics_platform.md) | The DiracX Analytics Platform          | Draft  |
+| [DX-ADR-011](DX-ADR-011_event_journal.md)      | The Analytics Event Journal            | Draft  |
+| [DX-ADR-012](DX-ADR-012_lakehouse_physical.md) | The Physical Lakehouse — DuckLake      | Draft  |
 
 ## Template
 
